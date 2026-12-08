@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from deduplicator import FileDeduplicator, _ComparisonFailure
+from deduplicator import DuplicateGroup, FileDeduplicator, FileIssue, _ComparisonFailure
 
 
 def test_short_sample_windows_cover_file_without_overlap(tmp_path):
@@ -40,7 +40,7 @@ def test_overlapping_roots_count_each_file_once_and_sort_groups(tmp_path):
 
     assert report.files_considered == 3
     assert report.groups == (
-        type(report.groups[0])(
+        DuplicateGroup(
             canonical=str(nested / "a.txt"),
             duplicates=(str(nested / "b.txt"), str(root / "z.txt")),
             size=4,
@@ -84,7 +84,7 @@ def test_comparison_failure_is_attributed_to_the_failing_path(tmp_path, monkeypa
     report = FileDeduplicator().scan(paths)
 
     assert report.issues == (
-        type(report.issues[0])(path=str(paths[1]), error="cannot read b"),
+        FileIssue(path=str(paths[1]), error="cannot read b"),
     )
     assert len(report.groups) == 1
     assert report.groups[0].canonical == str(paths[0])
@@ -120,7 +120,9 @@ def test_failed_hash_does_not_remove_discovered_file_from_count(tmp_path, monkey
 
     assert report.files_considered == 3
     assert [issue.path for issue in report.issues] == [str(second)]
-    assert len(report.groups) == 0
+    assert len(report.groups) == 1
+    assert report.groups[0].canonical == str(first)
+    assert report.groups[0].duplicates == (str(third),)
 
 
 def test_sample_hooks_reach_worker_limit(tmp_path, monkeypatch):

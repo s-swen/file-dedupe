@@ -1,0 +1,29 @@
+{
+  "version": 1,
+  "questions": [
+    {
+      "id": "q1",
+      "title": "Q1",
+      "prompt": {
+        "en": "How would you detect and handle a file that changes between discovery, hashing, and exact comparison?"
+      },
+      "answer": "My current implementation doesn't handle that, if I have enough time, I would consider use locks on file so that we don't encounter race condition mid change. "
+    },
+    {
+      "id": "q2",
+      "title": "Q2",
+      "prompt": {
+        "en": "How should hard links, inode identity, and repeated paths affect grouping and storage savings?"
+      },
+      "answer": "for links that point to the same inode, it doesn't take more storage space, since they point to the same inode in the disk. for grouping, they do cost extra time when we consider them in our pipline, I would detect if they point to the same inode and store them in the same group"
+    },
+    {
+      "id": "q3",
+      "title": "Q3",
+      "prompt": {
+        "en": "How would you choose queue, open-file, and worker bounds for local disks, network filesystems, and object storage?"
+      },
+      "answer": "I would split each task into its own stage and worker, use queue to pass s3 link around each state so that each stage could read finished work from the last stage, I would implement retry logic with exponential backoff, use async network io with a queue to decouple. I can think of temporal is a mature multistage workflow system that could handle this. "
+    }
+  ]
+}

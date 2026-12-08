@@ -138,25 +138,32 @@ class FileDeduplicator:
             elif stat.S_ISREG(info.st_mode):
                 by_size.setdefault(info.st_size, []).append(path)
             elif stat.S_ISDIR(info.st_mode):
+                children: list[tuple[Path, os.stat_result | None, OSError | None]] = []
                 try:
                     with os.scandir(path) as entries:
-                        children = sorted(entries, key=lambda entry: entry.name)
+                        for entry in entries:
+                            child = Path(entry.path)
+                            try:
+                                child_info = entry.stat(follow_symlinks=False)
+                            except OSError as exc:
+                                children.append((child, None, exc))
+                            else:
+                                children.append((child, child_info, None))
                 except OSError as exc:
+                    # Keep entries already discovered even if iteration later fails.
                     record_issue(path, exc)
-                    return
 
-                for entry in children:
-                    child = Path(entry.path)
+                for child, child_info, child_error in sorted(
+                    children, key=lambda item: str(item[0])
+                ):
                     child_identity = str(child)
                     if child_identity in visited:
                         continue
-                    try:
-                        child_info = entry.stat(follow_symlinks=False)
-                    except OSError as exc:
+                    if child_error is not None:
                         visited.add(child_identity)
-                        record_issue(child, exc)
-                        continue
-                    visit(child, child_info)
+                        record_issue(child, child_error)
+                    else:
+                        visit(child, child_info)
             else:
                 record_issue(path, OSError("special file is not supported"))
 

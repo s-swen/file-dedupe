@@ -122,50 +122,61 @@ class FileDeduplicator:
             issues[key] = FileIssue(path=key, error=str(error))
 
         def visit(path: Path, metadata: os.stat_result | None = None) -> None:
-            identity = str(path)
-            if identity in visited:
-                return
-            visited.add(identity)
+            # An explicit stack avoids recursion limits on deeply nested trees.
+            pending = [(path, metadata)]
 
-            try:
-                info = metadata if metadata is not None else path.lstat()
-            except OSError as exc:
-                record_issue(path, exc)
-                return
+            while pending:
+                current, current_metadata = pending.pop()
+                identity = str(current)
+                if identity in visited:
+                    continue
+                visited.add(identity)
 
-            if stat.S_ISLNK(info.st_mode):
-                record_issue(path, OSError("symbolic link not followed"))
-            elif stat.S_ISREG(info.st_mode):
-                by_size.setdefault(info.st_size, []).append(path)
-            elif stat.S_ISDIR(info.st_mode):
-                children: list[tuple[Path, os.stat_result | None, OSError | None]] = []
                 try:
-                    with os.scandir(path) as entries:
-                        for entry in entries:
-                            child = Path(entry.path)
-                            try:
-                                child_info = entry.stat(follow_symlinks=False)
-                            except OSError as exc:
-                                children.append((child, None, exc))
-                            else:
-                                children.append((child, child_info, None))
+                    info = (
+                        current_metadata
+                        if current_metadata is not None
+                        else current.lstat()
+                    )
                 except OSError as exc:
-                    # Keep entries already discovered even if iteration later fails.
-                    record_issue(path, exc)
+                    record_issue(current, exc)
+                    continue
 
-                for child, child_info, child_error in sorted(
-                    children, key=lambda item: str(item[0])
-                ):
-                    child_identity = str(child)
-                    if child_identity in visited:
-                        continue
-                    if child_error is not None:
-                        visited.add(child_identity)
-                        record_issue(child, child_error)
-                    else:
-                        visit(child, child_info)
-            else:
-                record_issue(path, OSError("special file is not supported"))
+                if stat.S_ISLNK(info.st_mode):
+                    record_issue(current, OSError("symbolic link not followed"))
+                elif stat.S_ISREG(info.st_mode):
+                    by_size.setdefault(info.st_size, []).append(current)
+                elif stat.S_ISDIR(info.st_mode):
+                    children: list[
+                        tuple[Path, os.stat_result | None, OSError | None]
+                    ] = []
+                    try:
+                        with os.scandir(current) as entries:
+                            for entry in entries:
+                                child = Path(entry.path)
+                                try:
+                                    child_info = entry.stat(follow_symlinks=False)
+                                except OSError as exc:
+                                    children.append((child, None, exc))
+                                else:
+                                    children.append((child, child_info, None))
+                    except OSError as exc:
+                        # Keep entries already discovered if iteration later fails.
+                        record_issue(current, exc)
+
+                    for child, child_info, child_error in sorted(
+                        children, key=lambda item: str(item[0]), reverse=True
+                    ):
+                        child_identity = str(child)
+                        if child_identity in visited:
+                            continue
+                        if child_error is not None:
+                            visited.add(child_identity)
+                            record_issue(child, child_error)
+                        else:
+                            pending.append((child, child_info))
+                else:
+                    record_issue(current, OSError("special file is not supported"))
 
         for root in paths:
             visit(Path(root))

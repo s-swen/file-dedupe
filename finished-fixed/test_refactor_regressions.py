@@ -3,9 +3,12 @@ import os
 import threading
 from pathlib import Path
 
-import pytest
-
-from deduplicator import DuplicateGroup, FileDeduplicator, FileIssue, _ComparisonFailure
+from deduplicator import (
+    DuplicateGroup,
+    FileDeduplicator,
+    FileIssue,
+    _ComparisonFailure,
+)
 
 
 def test_short_sample_windows_cover_file_without_overlap(tmp_path):
@@ -168,3 +171,15 @@ def test_missing_symlink_and_fifo_are_issues_without_stopping_scan(tmp_path):
     assert {str(missing), str(link)} <= issue_paths
     if hasattr(os, "mkfifo"):
         assert str(fifo) in issue_paths
+
+
+
+def test_empty_one_pass_input_returns_empty_report():
+    roots = iter(())
+
+    report = FileDeduplicator().scan(roots)
+
+    assert report.groups == ()
+    assert report.issues == ()
+    assert report.files_considered == 0
+    assert report.bytes_hashed == 0

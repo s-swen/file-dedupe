@@ -1,9 +1,11 @@
-"""Starter scaffold for the ArchiveSweep production deduplication pipeline."""
+"""Collision-safe, bounded-memory file deduplication."""
 
 from __future__ import annotations
 
 import hashlib
-from concurrent.futures import ThreadPoolExecutor
+import os
+import stat
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Iterable
@@ -32,6 +34,15 @@ class ScanReport:
     bytes_hashed: int
 
 
+class _ComparisonFailure(Exception):
+    """Carry the path responsible for a failed verification read."""
+
+    def __init__(self, path: Path, error: OSError):
+        self.path = path
+        self.error = error
+        super().__init__(str(error))
+
+
 class FileDeduplicator:
     def __init__(self, max_workers: int = 4, sample_size: int = 4096):
         if max_workers < 1 or sample_size < 1:
@@ -40,158 +51,246 @@ class FileDeduplicator:
         self.sample_size = sample_size
 
     def _full_digest(self, path: Path) -> tuple[str, int]:
-        """Return the file's full-content fingerprint and bytes read."""
+        """Return the SHA-256 digest and bytes read using bounded memory."""
         digest = hashlib.sha256()
         bytes_read = 0
-        with open(path, "rb") as f:
-            while chunk := f.read(CHUNK_SIZE):
+
+        with path.open("rb") as file:
+            while chunk := file.read(CHUNK_SIZE):
                 digest.update(chunk)
                 bytes_read += len(chunk)
+
         return digest.hexdigest(), bytes_read
 
     def _sample_fingerprint(self, path: Path, size: int) -> tuple[str, int]:
-        """Return a sample-based fingerprint and bytes read for a file."""
-        if size >= 2 * self.sample_size:
-            start_len = end_len = self.sample_size
-        else:
-            start_len = end_len = size // 2
+        """Hash disjoint windows from the start and end of a file."""
+        start_size = min(self.sample_size, size)
+        end_size = min(self.sample_size, size - start_size)
 
         digest = hashlib.sha256()
         bytes_read = 0
-        with open(path, "rb") as f:
-            if start_len:
-                data = f.read(start_len)
-                digest.update(data)
-                bytes_read += len(data)
-            if end_len:
-                f.seek(size - end_len)
-                data = f.read(end_len)
-                digest.update(data)
-                bytes_read += len(data)
+
+        with path.open("rb") as file:
+            if start_size:
+                start = file.read(start_size)
+                digest.update(start)
+                bytes_read += len(start)
+
+            if end_size:
+                file.seek(size - end_size)
+                end = file.read(end_size)
+                digest.update(end)
+                bytes_read += len(end)
+
         return digest.hexdigest(), bytes_read
 
-    def _same_bytes(self, a: Path, b: Path) -> bool:
-        """Return True if both files have identical bytes, comparing in chunks."""
-        with open(a, "rb") as fa, open(b, "rb") as fb:
+    def _same_bytes(self, first: Path, second: Path) -> bool:
+        """Compare two files byte-for-byte without loading either into memory."""
+
+        def open_file(path: Path):
+            try:
+                return path.open("rb")
+            except OSError as exc:
+                raise _ComparisonFailure(path, exc) from exc
+
+        with open_file(first) as left, open_file(second) as right:
             while True:
-                chunk_a = fa.read(CHUNK_SIZE)
-                chunk_b = fb.read(CHUNK_SIZE)
-                if chunk_a != chunk_b:
+                try:
+                    left_chunk = left.read(CHUNK_SIZE)
+                except OSError as exc:
+                    raise _ComparisonFailure(first, exc) from exc
+
+                try:
+                    right_chunk = right.read(CHUNK_SIZE)
+                except OSError as exc:
+                    raise _ComparisonFailure(second, exc) from exc
+
+                if left_chunk != right_chunk:
                     return False
-                if not chunk_a:
+                if not left_chunk:
                     return True
 
-    def _split_bucket(
-        self, paths: list[Path], same: Callable[[Path, Path], bool]
-    ) -> list[list[Path]]:
-        """Split files that share a digest into exact groups, one list per group."""
-        groups: list[list[Path]] = []
-        for path in paths:
-            for group in groups:
-                if same(group[0], path):
-                    group.append(path)
-                    break
+    def _group_by_size(
+        self, paths: Iterable[str | Path], issues: dict[str, FileIssue]
+    ) -> dict[int, list[Path]]:
+        """Discover each path once, without following links, and group files by size."""
+        by_size: dict[int, list[Path]] = {}
+        visited: set[str] = set()
+
+        def record_issue(path: Path, error: OSError) -> None:
+            key = str(path)
+            issues[key] = FileIssue(path=key, error=str(error))
+
+        def visit(path: Path, metadata: os.stat_result | None = None) -> None:
+            identity = str(path)
+            if identity in visited:
+                return
+            visited.add(identity)
+
+            try:
+                info = metadata if metadata is not None else path.lstat()
+            except OSError as exc:
+                record_issue(path, exc)
+                return
+
+            if stat.S_ISLNK(info.st_mode):
+                record_issue(path, OSError("symbolic link not followed"))
+            elif stat.S_ISREG(info.st_mode):
+                by_size.setdefault(info.st_size, []).append(path)
+            elif stat.S_ISDIR(info.st_mode):
+                try:
+                    with os.scandir(path) as entries:
+                        children = sorted(entries, key=lambda entry: entry.name)
+                except OSError as exc:
+                    record_issue(path, exc)
+                    return
+
+                for entry in children:
+                    child = Path(entry.path)
+                    child_identity = str(child)
+                    if child_identity in visited:
+                        continue
+                    try:
+                        child_info = entry.stat(follow_symlinks=False)
+                    except OSError as exc:
+                        visited.add(child_identity)
+                        record_issue(child, exc)
+                        continue
+                    visit(child, child_info)
             else:
+                record_issue(path, OSError("special file is not supported"))
+
+        for root in paths:
+            visit(Path(root))
+
+        return by_size
+
+    def _run_stage(
+        self,
+        paths: list[Path],
+        hook: Callable[[Path], tuple[str, int]],
+        issues: dict[str, FileIssue],
+    ) -> tuple[dict[str, list[Path]], int]:
+        """Run one hashing stage concurrently and account only completed hooks."""
+        buckets: dict[str, list[Path]] = {}
+        bytes_hashed = 0
+
+        with ThreadPoolExecutor(max_workers=self.max_workers) as executor:
+            futures = {executor.submit(hook, path): path for path in paths}
+            for future in as_completed(futures):
+                path = futures[future]
+                try:
+                    digest, bytes_read = future.result()
+                except OSError as exc:
+                    key = str(path)
+                    issues[key] = FileIssue(path=key, error=str(exc))
+                    continue
+
+                bytes_hashed += bytes_read
+                buckets.setdefault(digest, []).append(path)
+
+        return buckets, bytes_hashed
+
+    def _split_bucket(
+        self,
+        paths: list[Path],
+        same: Callable[[Path, Path], bool],
+        on_error: Callable[[Path, OSError], None],
+    ) -> list[list[Path]]:
+        """Partition a digest bucket into exact-content groups."""
+        groups: list[list[Path]] = []
+        pending = sorted(paths, key=str)
+
+        while pending:
+            path = pending.pop(0)
+            placed = False
+            failed = False
+
+            for group in groups:
+                try:
+                    matches = same(group[0], path)
+                except _ComparisonFailure as failure:
+                    on_error(failure.path, failure.error)
+
+                    if failure.path == path:
+                        failed = True
+                        break
+
+                    # The representative failed. Re-check its former peers
+                    # rather than trusting a group whose anchor disappeared.
+                    pending = [*group[1:], path, *pending]
+                    groups.remove(group)
+                    placed = True
+                    break
+
+                if matches:
+                    group.append(path)
+                    placed = True
+                    break
+
+            if not placed and not failed:
                 groups.append([path])
+
         return groups
 
     def scan(self, paths: Iterable[str | Path]) -> ScanReport:
-        """Scan the supplied roots and return all duplicate groups and issues."""
+        """Scan file and directory roots and return deterministic duplicate groups."""
         issues: dict[str, FileIssue] = {}
         by_size = self._group_by_size(paths, issues)
-        files_considered = sum(len(files) for files in by_size.values())
+        files_considered = sum(map(len, by_size.values()))
         bytes_hashed = 0
-        groups: list[DuplicateGroup] = []
+        duplicate_groups: list[DuplicateGroup] = []
 
-        for size, files in by_size.items():
-            if len(files) < 2:
+        for size, same_size_files in by_size.items():
+            if len(same_size_files) < 2:
                 continue
 
-            by_sample: dict[str, list[Path]] = {}
-            with ThreadPoolExecutor(max_workers=self.max_workers) as pool:
-                futures = [pool.submit(self._sample_fingerprint, p, size) for p in files]
-                for path, future in zip(files, futures):
-                    try:
-                        digest, n = future.result()
-                    except OSError as exc:
-                        issues[str(path)] = FileIssue(path=str(path), error=str(exc))
-                        continue
-                    bytes_hashed += n
-                    by_sample.setdefault(digest, []).append(path)
+            sample_buckets, sample_bytes = self._run_stage(
+                same_size_files,
+                lambda path: self._sample_fingerprint(path, size),
+                issues,
+            )
+            bytes_hashed += sample_bytes
 
-            for sample_bucket in by_sample.values():
-                if len(sample_bucket) < 2:
+            for sample_candidates in sample_buckets.values():
+                if len(sample_candidates) < 2:
                     continue
 
-                by_full: dict[str, list[Path]] = {}
-                with ThreadPoolExecutor(max_workers=self.max_workers) as pool:
-                    futures = [pool.submit(self._full_digest, p) for p in sample_bucket]
-                    for path, future in zip(sample_bucket, futures):
-                        try:
-                            digest, n = future.result()
-                        except OSError as exc:
-                            issues[str(path)] = FileIssue(path=str(path), error=str(exc))
-                            continue
-                        bytes_hashed += n
-                        by_full.setdefault(digest, []).append(path)
+                digest_buckets, full_hash_bytes = self._run_stage(
+                    sample_candidates, self._full_digest, issues
+                )
+                bytes_hashed += full_hash_bytes
 
-                for full_bucket in by_full.values():
-                    if len(full_bucket) < 2:
+                for digest_candidates in digest_buckets.values():
+                    if len(digest_candidates) < 2:
                         continue
-                    def safe_same(a: Path, b: Path) -> bool:
-                        try:
-                            return self._same_bytes(a, b)
-                        except OSError as exc:
-                            key = min(str(a), str(b))
-                            issues[key] = FileIssue(path=key, error=str(exc))
-                            return False
 
-                    for exact in self._split_bucket(full_bucket, safe_same):
-                        if len(exact) < 2:
+                    def record_comparison_issue(path: Path, error: OSError) -> None:
+                        key = str(path)
+                        issues[key] = FileIssue(path=key, error=str(error))
+
+                    exact_groups = self._split_bucket(
+                        digest_candidates,
+                        self._same_bytes,
+                        record_comparison_issue,
+                    )
+
+                    for exact_group in exact_groups:
+                        if len(exact_group) < 2:
                             continue
-                        canonical = min(exact, key=str)
-                        duplicates = tuple(
-                            sorted(str(p) for p in exact if p != canonical)
-                        )
-                        groups.append(
+
+                        members = sorted(map(str, exact_group))
+                        duplicate_groups.append(
                             DuplicateGroup(
-                                canonical=str(canonical),
-                                duplicates=duplicates,
+                                canonical=members[0],
+                                duplicates=tuple(members[1:]),
                                 size=size,
                             )
                         )
 
         return ScanReport(
-            groups=tuple(groups),
-            issues=tuple(issues.values()),
+            groups=tuple(sorted(duplicate_groups, key=lambda group: group.canonical)),
+            issues=tuple(sorted(issues.values(), key=lambda issue: (issue.path, issue.error))),
             files_considered=files_considered,
             bytes_hashed=bytes_hashed,
         )
-    
-    ##
-    def _group_by_size(
-        self, paths: Iterable[str | Path], issues: dict[str, FileIssue]
-    ) -> dict[int, list[Path]]:
-        """Map each regular file's size to the files discovered with that size."""
-        by_size: dict[int, list[Path]] = {}
-        for root in paths:
-            root_path = Path(root)
-            try:
-                if not root_path.exists():
-                    raise FileNotFoundError(f"no such path: {root_path}")
-                if root_path.is_symlink():
-                    raise OSError(f"symbolic link not followed: {root_path}")
-                if root_path.is_file():
-                    candidates = [root_path]
-                elif root_path.is_dir():
-                    candidates = root_path.rglob("*")
-                else:
-                    raise OSError(f"special file not supported: {root_path}")
-                for path in candidates:
-                    if path.is_symlink() or not path.is_file():
-                        continue
-                    by_size.setdefault(path.stat().st_size, []).append(path)
-            except OSError as exc:
-                issues[str(root_path)] = FileIssue(path=str(root_path), error=str(exc))
-                continue
-        return by_size

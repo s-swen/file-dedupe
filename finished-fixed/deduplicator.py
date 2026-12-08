@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import os
 import stat
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from pathlib import Path
@@ -217,10 +218,10 @@ class FileDeduplicator:
     ) -> list[list[Path]]:
         """Partition a digest bucket into exact-content groups."""
         groups: list[list[Path]] = []
-        pending = sorted(paths, key=str)
+        pending = deque(sorted(paths, key=str))
 
         while pending:
-            path = pending.pop(0)
+            path = pending.popleft()
             placed = False
             failed = False
 
@@ -236,7 +237,7 @@ class FileDeduplicator:
 
                     # The representative failed. Re-check its former peers
                     # rather than trusting a group whose anchor disappeared.
-                    pending = [*group[1:], path, *pending]
+                    pending.extendleft(reversed([*group[1:], path]))
                     groups.remove(group)
                     placed = True
                     break

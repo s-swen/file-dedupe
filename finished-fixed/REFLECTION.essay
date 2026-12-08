@@ -7,7 +7,7 @@
       "prompt": {
         "en": "How would you detect and handle a file that changes between discovery, hashing, and exact comparison?"
       },
-      "answer": "My current implementation doesn't handle that, if I have enough time, I would consider use locks on file so that we don't encounter race condition mid change. "
+      "answer": "A scan is not automatically a snapshot: a file can be replaced, truncated, or modified between stages. I would record a metadata fingerprint at discovery (device, inode, size, mtime_ns, and ctime_ns), then open the file and use fstat() on the open descriptor before and after hashing or comparison. If the identity or version-relevant metadata changes, I would not report the result as a confirmed duplicate; I would retry a bounded number of times or return a FileIssue. Keeping an open descriptor prevents a later path replacement from silently redirecting that particular read, but it does not prevent in-place writes. Advisory locks are not a complete solution because other processes may ignore them and some filesystems do not provide reliable locking. For object storage, I would use immutable object versions or ETags where their semantics are strong enough. Even metadata checks are best-effort rather than a universal proof of an atomic snapshot."
     },
     {
       "id": "q2",
@@ -15,7 +15,7 @@
       "prompt": {
         "en": "How should hard links, inode identity, and repeated paths affect grouping and storage savings?"
       },
-      "answer": "for links that point to the same inode, it doesn't take more storage space, since they point to the same inode in the disk. for grouping, they do cost extra time when we consider them in our pipline, I would detect if they point to the same inode and store them in the same group"
+      "answer": "Hard links are different directory entries that refer to the same underlying inode on a filesystem. They already share the same data blocks, so replacing one hard link with another does not create additional storage savings. I would use (st_dev, st_ino) as a scan-time optimization to avoid hashing and comparing the same physical file repeatedly, while still preserving every distinct logical path in the report if the product contract asks for paths. I would not treat inode identity as the definition of duplicate content: two different inodes can contain identical bytes, and those are the candidates that content deduplication is intended to find. Inode numbers are filesystem-local and can be reused after deletion, so the identity is only safe while the relevant objects are known to remain alive; it should not be persisted as a permanent content identifier."
     },
     {
       "id": "q3",
@@ -23,7 +23,7 @@
       "prompt": {
         "en": "How would you choose queue, open-file, and worker bounds for local disks, network filesystems, and object storage?"
       },
-      "answer": "I would split each task into its own stage and worker, use queue to pass s3 link around each state so that each stage could read finished work from the last stage, I would implement retry logic with exponential backoff, use async network io with a queue to decouple. I can think of temporal is a mature multistage workflow system that could handle this. "
+      "answer": "I would choose limits from measurements rather than use one large worker count everywhere. On a local SSD, a small thread pool and a modest number of open files are usually enough; too much parallelism can increase random I/O and contention, and hashing may become CPU-bound once storage is fast. On a network filesystem, a somewhat larger bounded pool can hide latency, but I would cap open descriptors and watch server throttling and tail latency. For object storage, I would use asynchronous requests with bounded concurrency, a bounded queue, backpressure, timeouts, and retries with exponential backoff plus jitter for transient failures. Queue capacity should be a small multiple of active workers, not an unbounded backlog, and each stage should release resources before accepting unlimited more work. I would tune chunk size, worker count, queue depth, and connection limits using throughput, memory, error rate, and p95/p99 latency. A workflow engine such as Temporal is useful when jobs must survive process restarts or span long-running distributed stages; it is unnecessary complexity for this local, synchronous scanner."
     }
   ]
 }
